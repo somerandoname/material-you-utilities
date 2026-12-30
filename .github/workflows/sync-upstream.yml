@@ -1,0 +1,94 @@
+name: Sync upstream release
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+      UPSTREAM: Nerwyn/material-you-utilities
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          token: ${{ secrets.SYNC_TOKEN }}
+          fetch-depth: 0
+
+      - name: Sync new upstream tags
+        run: |
+          set -euo pipefail
+          URL="https://github.com/$UPSTREAM.git"
+
+          # Version-sorted upstream tags; versionsort.suffix makes 2.2.2-beta.1 sort before 2.2.2.
+          TAGS=$(git -c versionsort.suffix=- ls-remote --tags --refs --sort=v:refname "$URL" | awk -F/ '{print $3}')
+          if [ -z "$TAGS" ]; then
+            echo "No upstream tags found"
+            exit 0
+          fi
+          STABLE=$(grep -v -- '-' <<<"$TAGS" | tail -n1 || true)
+          LATEST=$(tail -n1 <<<"$TAGS")
+          echo "Latest stable upstream tag: ${STABLE:-none}"
+          echo "Latest upstream tag: $LATEST"
+
+          cp .github/workflows/sync-upstream.yml "$RUNNER_TEMP/"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Stable first, then a newer pre-release if there is one.
+          for TAG in $(printf '%s\n' "$STABLE" "$LATEST" | awk 'NF && !seen[$0]++'); do
+            if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+              echo "Already synced $TAG"
+              continue
+            fi
+            echo "Syncing $TAG"
+
+            git fetch -q --no-tags "$URL" "refs/tags/$TAG:refs/tags/upstream-$TAG"
+            git checkout -q --detach "upstream-$TAG"
+            git tag -d "upstream-$TAG"
+
+            mkdir -p .github/workflows
+            cp "$RUNNER_TEMP/sync-upstream.yml" .github/workflows/
+
+            MIN=$(jq -r '.homeassistant // empty' hacs.json)
+            jq --tab 'del(.homeassistant)' hacs.json > hacs.tmp && mv hacs.tmp hacs.json
+
+            git add -A
+            git commit -q -m "Sync upstream $TAG and remove minimum HA version from hacs.json"
+            git tag "$TAG"
+            git push -q origin "refs/tags/$TAG"
+
+            # Release info from upstream, if the release has been published.
+            NOTES="$RUNNER_TEMP/notes-$TAG.md"
+            if INFO=$(gh release view "$TAG" -R "$UPSTREAM" --json name,body,isPrerelease 2>/dev/null); then
+              TITLE=$(jq -r '.name // empty' <<<"$INFO")
+              PRE=$(jq -r '.isPrerelease' <<<"$INFO")
+              BODY=$(jq -r '.body // empty' <<<"$INFO")
+            else
+              TITLE=""; PRE=false; BODY=""
+            fi
+            [ -z "$TITLE" ] && TITLE="$TAG"
+            case "$TAG" in *-*) PRE=true ;; esac
+
+            {
+              if [ -n "$MIN" ]; then
+                printf '> [!IMPORTANT]\n> Requires Home Assistant %s or newer.\n\n' "$MIN"
+              fi
+              printf '%s\n' "$BODY"
+            } > "$NOTES"
+
+            if [ "$PRE" = "true" ]; then
+              gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TITLE" \
+                --notes-file "$NOTES" --verify-tag --prerelease --latest=false
+            else
+              git push -q --force origin HEAD:main
+              gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TITLE" \
+                --notes-file "$NOTES" --verify-tag --latest
+            fi
+          done
